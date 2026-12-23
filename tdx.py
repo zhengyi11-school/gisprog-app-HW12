@@ -18,9 +18,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pandas as pd
-import psycopg
 import requests
-from psycopg.types.json import Jsonb
 
 TW = ZoneInfo("Asia/Taipei")
 AUTH_URL = "https://tdx.transportdata.tw/auth/realms/TDXConnect/protocol/openid-connect/token"
@@ -151,54 +149,10 @@ def _錯誤說明(e):
     return type(e).__name__
 
 
-def _讀取站點快取(資料庫網址, 縣市):
-    """讀取資料庫中的站點資料和上次成功抓取時間。"""
-    with psycopg.connect(資料庫網址, connect_timeout=5) as 連線:
-        連線.execute("""
-            CREATE TABLE IF NOT EXISTS tdx_station_cache (
-                city TEXT PRIMARY KEY,
-                stations JSONB NOT NULL,
-                fetched_at TIMESTAMPTZ NOT NULL
-            )
-        """)
-        return 連線.execute(
-            "SELECT stations, fetched_at FROM tdx_station_cache WHERE city = %s",
-            (縣市,),
-        ).fetchone()
-
-
-def _儲存站點快取(資料庫網址, 縣市, 站點資料, 抓取時間):
-    with psycopg.connect(資料庫網址, connect_timeout=5) as 連線:
-        連線.execute("""
-            INSERT INTO tdx_station_cache (city, stations, fetched_at)
-            VALUES (%s, %s, %s)
-            ON CONFLICT (city) DO UPDATE
-            SET stations = EXCLUDED.stations, fetched_at = EXCLUDED.fetched_at
-            WHERE EXCLUDED.fetched_at > tdx_station_cache.fetched_at
-        """, (縣市, Jsonb(站點資料), 抓取時間))
-
-
 def _更新站點(快取, 縣市, 現在):
     """站點資料超過 24 小時才重抓；抓不到就沿用舊的，連舊的都沒有就讀快照。"""
     if "站點" in 快取 and 現在 - 快取["站點時間"] < timedelta(hours=站點快取小時):
         return
-    資料庫網址 = os.environ.get("DATABASE_URL", "").strip()
-    if 資料庫網址:
-        try:
-            資料庫快取 = _讀取站點快取(資料庫網址, 縣市)
-        except psycopg.Error:
-            print("站點快取資料庫讀取失敗，改用原有資料流程。", flush=True)
-        else:
-            if 資料庫快取:
-                舊資料, 舊抓取時間 = 資料庫快取
-                記憶體抓取時間 = 快取.get("站點時間")
-                if 記憶體抓取時間 is None or 舊抓取時間 > 記憶體抓取時間:
-                    快取["站點"] = _整理站點(舊資料)
-                    快取["站點時間"] = 舊抓取時間
-                if 現在 - 快取["站點時間"] < timedelta(hours=站點快取小時):
-                    print(f"沿用資料庫中的 {縣市} 站點快取。", flush=True)
-                    return
-
     try:
         新資料 = _呼叫("Station", 縣市, 站點欄位)
         快取["站點"] = _整理站點(新資料)
@@ -210,13 +164,7 @@ def _更新站點(快取, 縣市, 現在):
         快取["站點時間"] = 現在
         return
 
-    抓取時間 = datetime.now(TW)
-    快取["站點時間"] = 抓取時間
-    if 資料庫網址:
-        try:
-            _儲存站點快取(資料庫網址, 縣市, 新資料, 抓取時間)
-        except psycopg.Error:
-            print("站點快取資料庫寫入失敗，已將新資料保留在記憶體。", flush=True)
+    快取["站點時間"] = datetime.now(TW)
 
 
 def _更新即時(快取, 縣市, 現在):

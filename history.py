@@ -1,4 +1,4 @@
-"""歷史資料層：用 DuckDB 查 data/history/ 裡的 Parquet 快照（W10 收集的 14 次快照）。
+"""歷史資料層：用 DuckDB 查 data/history/ 裡 W10 收集的 Parquet 快照。
 
 - 不呼叫 TDX，不扣點。資料放在 repo 裡，跟著 Docker 映像一起部署：
   Render 重啟、休眠後，執行時寫入的檔案會消失，但映像裡的檔案還在。
@@ -7,16 +7,17 @@
 - 使用者選的值一律用 ? 傳進 SQL（參數化查詢），不接進 SQL 字串。
 - 建完表就關掉讀檔與連網：之後的查詢就算被 SQL 注入，也讀不到伺服器上的檔案。
 
-換縣市時，改下面的「縣市」，並把 data/history/ 換成自己縣市的檔案。
+換縣市時，依照實際檔名調整「縣市」與「快照檔名前綴」。
 """
 
 from pathlib import Path
 
 import duckdb
 
-縣市 = "Taichung"
+縣市 = "Kaohsiung"
+快照檔名前綴 = "KaohsiungCounty"
 歷史資料夾 = Path(__file__).parent / "data" / "history"
-快照檔 = (歷史資料夾 / "availability" / f"{縣市}_*.parquet").as_posix()  # * 萬用字元：14 個檔一次讀
+快照檔 = (歷史資料夾 / "availability" / f"{快照檔名前綴}_*.parquet").as_posix()  # 一次讀取符合檔名樣式的快照
 站點鄉鎮檔 = (歷史資料夾 / f"站點鄉鎮_{縣市}.parquet").as_posix()
 
 # 伺服器啟動時建一次，所有使用者共用（和 tdx.py 的快取一樣放在模組層級）

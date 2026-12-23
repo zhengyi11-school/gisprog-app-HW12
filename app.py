@@ -9,10 +9,12 @@ from pathlib import Path
 import sqlite3
 
 import pandas as pd
+import plotly.graph_objects as go
 import solara
 from ipyleaflet import DivIcon, LayerGroup, Map, Marker, Popup, TileLayer
 from ipywidgets import HTML
 
+import history
 from tdx import 取得即時資料, 即時模式, 快取分鐘
 
 縣市 = "Kaohsiung"
@@ -61,6 +63,13 @@ def 站況符號(顏色, 形狀):
 
 # 快照只在啟動時讀取。即時模式由開啟的頁面讀取共用快取。
 快照 = None if 即時模式 else 取得即時資料(縣市)
+歷史座標 = 取得即時資料(縣市, 使用快照=True)["表"][["StationUID", "緯度", "經度"]]
+歷史概況 = history.資料概況()
+歷史行政區 = [所有行政區, *sorted(history.鄉鎮清單())]
+歷史時段 = [f"{小時:02d}:00" for 小時 in history.鄉鎮小時(None)["小時"]]
+分級標籤 = ["0%", "大於 0% 至 25%", "大於 25% 至 50%", "大於 50% 至 75%", "大於 75%"]
+空車色階 = ["#eff3ff", "#bdd7e7", "#6baed6", "#3182bd", "#08519c"]
+滿站色階 = ["#fff5eb", "#fdd0a2", "#fdae6b", "#e6550d", "#a63603"]
 
 
 def use_定時檢查():
@@ -76,12 +85,8 @@ def use_定時檢查():
     return 結果.value or 初始資料
 
 
-def 建立站點地圖(資料):
-    """每種站況共用一個地圖圖層，站點可點選查看資訊。"""
-    有座標 = 資料.dropna(subset=["緯度", "經度"])
-    if 有座標.empty:
-        return None
-
+def 建立底圖(有座標):
+    """依站點分布設定地圖範圍，並留出邊界。"""
     中心點 = (有座標["緯度"].mean(), 有座標["經度"].mean())
     底圖 = TileLayer(
         name="臺灣通用電子地圖",
@@ -92,7 +97,24 @@ def 建立站點地圖(資料):
     地圖 = Map(center=中心點, zoom=11, layers=(底圖,))
     地圖.layout.height = "480px"
     地圖.layout.width = "100%"
+    緯度留白 = max((有座標["緯度"].max() - 有座標["緯度"].min()) * 0.08, 0.003)
+    經度留白 = max((有座標["經度"].max() - 有座標["經度"].min()) * 0.08, 0.003)
+    地圖.fit_bounds(
+        [
+            [有座標["緯度"].min() - 緯度留白, 有座標["經度"].min() - 經度留白],
+            [有座標["緯度"].max() + 緯度留白, 有座標["經度"].max() + 經度留白],
+        ]
+    )
+    return 地圖
 
+
+def 建立站點地圖(資料):
+    """每種站況共用一個地圖圖層，站點可點選查看資訊。"""
+    有座標 = 資料.dropna(subset=["緯度", "經度"])
+    if 有座標.empty:
+        return None
+
+    地圖 = 建立底圖(有座標)
     站點資訊 = HTML()
     彈出視窗 = Popup(child=站點資訊, close_button=True, auto_close=True)
 
@@ -129,15 +151,6 @@ def 建立站點地圖(資料):
             標記們.append(標記)
         地圖.add(LayerGroup(name=標籤, layers=標記們))
 
-    # 依篩選後站點範圍取景，並留一點邊界，避免邊緣站點被切掉。
-    緯度留白 = max((有座標["緯度"].max() - 有座標["緯度"].min()) * 0.08, 0.003)
-    經度留白 = max((有座標["經度"].max() - 有座標["經度"].min()) * 0.08, 0.003)
-    地圖.fit_bounds(
-        [
-            [有座標["緯度"].min() - 緯度留白, 有座標["經度"].min() - 經度留白],
-            [有座標["緯度"].max() + 緯度留白, 有座標["經度"].max() + 經度留白],
-        ]
-    )
     return 地圖
 
 # 門檻變更時，頁面會重新計算空站比例。
@@ -231,7 +244,7 @@ def 格式化時間(時間):
 
 
 @solara.component
-def Page():
+def 即時頁():
     資料 = use_定時檢查()
     原始站點 = 資料["表"]
     站點資料 = solara.use_memo(
@@ -262,6 +275,7 @@ def Page():
 
     with solara.Column(style={"width": "100%", "min-width": "0"}):
         solara.Title("高雄Youbike站點即時空站與滿站資訊")
+        solara.Link("/history", children=["歷史"])
         solara.Markdown("# 高雄Youbike站點即時空站與滿站資訊")
         來源 = "TDX 高雄 YouBike 快照" if 資料["抓取時間"] is None else "TDX 高雄 YouBike 即時資料"
         solara.Markdown(
@@ -327,3 +341,168 @@ def Page():
         站數欄 = ["營運站數", "空站數", "滿站數"]
         各區統計[站數欄] = 各區統計[站數欄].fillna(0).astype(int)
         顯示行政區表格(各區統計, 顯示區)
+
+
+def 小時空車圖(統計):
+    """顯示站次比例，並在各時段標出使用的快照數。"""
+    時段 = [f"{小時:02d}:00" for 小時 in 統計["小時"]]
+    圖 = go.Figure(go.Bar(
+        x=時段,
+        y=統計["空車比例"],
+        customdata=統計[["快照數", "空車站次", "站次"]],
+        text=[f"{比例:.1%}（{數量} 次）" for 比例, 數量 in zip(統計["空車比例"], 統計["快照數"])],
+        textposition="auto",
+        marker_color=["#a63603" if 數量 <= 2 else "#0072B2" for 數量 in 統計["快照數"]],
+        hovertemplate=(
+            "%{x}｜空車比例 %{y:.1%}<br>快照 %{customdata[0]} 次"
+            "<br>空車 %{customdata[1]} ／營運 %{customdata[2]} 站次<extra></extra>"
+        ),
+    ))
+    圖.update_layout(
+        height=310,
+        margin=dict(l=48, r=16, t=20, b=48),
+        xaxis=dict(title="臺灣時間", type="category"),
+        yaxis=dict(title="空車比例", tickformat=".0%", rangemode="tozero"),
+    )
+    return 圖
+
+
+def 比例分級(比例):
+    """將比例換成圖例中的五級索引。"""
+    return sum(比例 > 門檻值 for 門檻值 in (0, .25, .50, .75))
+
+
+def 建立歷史地圖(站點, 顯示空車, 顯示滿站, 選取行政區):
+    """外圈顯示空車比例，中心顯示滿站比例。"""
+    有座標 = 站點.dropna(subset=["緯度", "經度"])
+    if 有座標.empty:
+        return None
+
+    地圖 = 建立底圖(有座標)
+    圖示們 = {}
+    標記們 = []
+    for 站 in 有座標.to_dict("records"):
+        空車級 = 比例分級(站["空車比例"]) if 顯示空車 else None
+        滿站級 = 比例分級(站["滿站比例"]) if 顯示滿站 else None
+        分級 = (空車級, 滿站級)
+        if 分級 not in 圖示們:
+            外圈 = 空車色階[空車級] if 顯示空車 else "#ececec"
+            中心 = 滿站色階[滿站級] if 顯示滿站 else ("#ffffff" if 顯示空車 else "#666666")
+            圖示們[分級] = DivIcon(
+                html=(
+                    '<span class="station-marker-symbol" aria-hidden="true" '
+                    'style="display:flex;width:18px;height:18px;border-radius:50%;'
+                    f'border:1px solid #222;background:{外圈};align-items:center;justify-content:center">'
+                    f'<span style="width:8px;height:8px;border:1px solid #333;border-radius:50%;background:{中心}"></span>'
+                    '</span>'
+                ),
+                icon_size=(18, 18),
+                icon_anchor=(9, 9),
+            )
+        標記 = Marker(
+            location=(站["緯度"], 站["經度"]),
+            title=(
+                f"{站['站名']}（{站['鄉鎮市區']}）｜營運 {站['營運次數']} 次"
+                f"｜空車 {站['空車比例']:.1%}｜滿站 {站['滿站比例']:.1%}"
+            ),
+            icon=圖示們[分級],
+            draggable=False,
+        )
+        標記.on_click(lambda 行政區=站["鄉鎮市區"], **事件: 選取行政區(行政區))
+        標記們.append(標記)
+    地圖.add(LayerGroup(name="歷史站點", layers=標記們))
+    return 地圖
+
+
+def 顯示分級圖例(名稱, 色階):
+    圖例 = "".join(
+        f'<span style="white-space:nowrap"><span aria-hidden="true" '
+        f'style="display:inline-block;width:12px;height:12px;border:1px solid #333;background:{顏色}">'
+        f'</span> {標籤}</span>'
+        for 顏色, 標籤 in zip(色階, 分級標籤)
+    )
+    solara.HTML(style="display:flex;flex-wrap:wrap;gap:4px 12px;", unsafe_innerHTML=f"<strong>{名稱}</strong>{圖例}")
+
+
+@solara.component
+def 歷史頁():
+    選取區, 設定選取區 = solara.use_state(所有行政區)
+    時段, 設定時段 = solara.use_state(歷史時段[0] if 歷史時段 else None)
+    顯示空車, 設定顯示空車 = solara.use_state(False)
+    顯示滿站, 設定顯示滿站 = solara.use_state(False)
+    鄉鎮 = None if 選取區 == 所有行政區 else 選取區
+    小時統計 = solara.use_memo(lambda: history.鄉鎮小時(鄉鎮), [鄉鎮])
+
+    def 取得地圖站點():
+        if 時段 is None:
+            return None
+        站點 = history.站點小時(鄉鎮, int(時段[:2]))
+        return 站點.merge(歷史座標, on="StationUID", how="left", validate="many_to_one")
+
+    地圖站點 = solara.use_memo(取得地圖站點, [鄉鎮, 時段])
+    地圖 = solara.use_memo(
+        lambda: 建立歷史地圖(地圖站點, 顯示空車, 顯示滿站, 設定選取區) if 地圖站點 is not None else None,
+        [id(地圖站點), 顯示空車, 顯示滿站],
+    )
+
+    with solara.Column(style={"width": "100%", "min-width": "0"}):
+        solara.Title("高雄 YouBike 歷史資料")
+        solara.Link("/", children=["回即時頁"])
+        solara.Markdown("# 高雄 YouBike 歷史資料")
+        solara.Info("本頁只負責查詢歷史資料，並不是即時資料，也不會自動更新。")
+        開始 = 格式化時間(歷史概況["開始"])
+        結束 = 格式化時間(歷史概況["結束"])
+        solara.Markdown(
+            f"資料來源為 TDX 高雄 YouBike 歷史快照。行政區採用 HW13 站點對照表，"
+            "座標來自儲存在專案中的 TDX 站點快照。  \n"
+            f"資料時間為 **{開始} 至 {結束}**（臺灣時間），共 **{歷史概況['快照數']} 次快照**。  \n"
+            "歷史資料隨專案一起部署。新增快照後須重新部署，頁面才會顯示新資料。"
+        )
+        solara.Select("行政區", value=選取區, values=歷史行政區, on_value=設定選取區)
+        solara.Markdown(f"## {選取區}各小時空車比例")
+        if 小時統計.empty:
+            solara.Info("目前沒有可統計的歷史資料。")
+        else:
+            solara.FigurePlotly(小時空車圖(小時統計))
+            少量時段 = 小時統計[小時統計["快照數"] <= 2]
+            if not 少量時段.empty:
+                時段說明 = "、".join(
+                    f"{列.小時:02d}:00（{列.快照數} 次）" for 列 in 少量時段.itertuples()
+                )
+                solara.Warning(f"{時段說明}的快照較少，空車比例可能無法代表整個小時。")
+            solara.Markdown("空車比例以可借車為 0 的站次除以正常營運的總站次。")
+
+        if not 歷史時段:
+            return
+        solara.Markdown("## 歷史站點地圖")
+        solara.Select("地圖時段（臺灣時間）", value=時段, values=歷史時段, on_value=設定時段)
+        with solara.Row():
+            solara.Checkbox(label="空車比例", value=顯示空車, on_value=設定顯示空車)
+            solara.Checkbox(label="滿站比例", value=顯示滿站, on_value=設定顯示滿站)
+        solara.Markdown(
+            "點選站點可切換到該行政區。分級以每站在所選時段的營運次數為分母，"
+            "空車指可借車 0 台，滿站指可還空位 0 位。"
+        )
+        if 顯示空車:
+            顯示分級圖例("空車比例（外圈）", 空車色階)
+        if 顯示滿站:
+            顯示分級圖例("滿站比例（中心）", 滿站色階)
+        if 地圖 is None:
+            solara.Info("這個行政區和時段沒有可定位的營運站點。")
+        else:
+            缺座標數 = int(地圖站點[["緯度", "經度"]].isna().any(axis=1).sum())
+            if 缺座標數:
+                solara.Info(f"有 {缺座標數} 個歷史站點未配對到座標。")
+            solara.Style("""
+                .leaflet-div-icon:has(.station-marker-symbol) {
+                    background: transparent;
+                    border: 0;
+                }
+            """)
+            solara.display(地圖)
+
+
+routes = [
+    solara.Route(path="/", component=即時頁, label="即時"),
+    solara.Route(path="history", component=歷史頁, label="歷史"),
+]

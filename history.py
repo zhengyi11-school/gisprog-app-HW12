@@ -22,17 +22,18 @@ import duckdb
 
 # 伺服器啟動時建一次，所有使用者共用（和 tdx.py 的快取一樣放在模組層級）
 _con = duckdb.connect()  # 記憶體中的資料庫
-_con.sql(f"""
+_con.execute("""
 CREATE TABLE 歷史 AS
 SELECT timezone('Asia/Taipei', k.抓取時間)            AS 抓取時間,  -- 轉成臺灣時間：Render 的時鐘是 UTC
        k.StationUID,
        replace(n.站點名稱, 'YouBike2.0_', '')          AS 站名,
        n.鄉鎮市區,
-       coalesce(k.AvailableRentBikes, 0) = 0          AS 空車       -- 和 W12 一樣：Moovo 可借車為 0 時沒有這個欄位
-FROM read_parquet('{快照檔}') k
-JOIN read_parquet('{站點鄉鎮檔}') n ON k.StationUID = n.StationUID
+       coalesce(k.AvailableRentBikes, 0) = 0          AS 空車,      -- 沿用 notebook 的空車定義
+       k.AvailableReturnBikes = 0                    AS 滿站
+FROM read_parquet(?) k
+JOIN read_parquet(?) n ON k.StationUID = n.StationUID
 WHERE k.ServiceStatus = 1                                        -- 只看正常營運的站
-""")
+""", [快照檔, 站點鄉鎮檔])
 # 表建好了，關掉讀檔與連網。之後的查詢就算被 SQL 注入，也讀不到伺服器上的檔案
 # （例如環境變數裡的 TDX 金鑰）。要讀新的檔案，寫在這一行之前。
 _con.execute("SET enable_external_access = false")
@@ -43,8 +44,11 @@ def _查詢(sql, 參數=None):
 
     同一個連線不能同時給好幾個使用者用，所以每次查詢開一個自己的 cursor，查完就關。
     """
+    # SQL 的 ? 依序對應清單中的值，行政區和時段都從這裡傳入。
+    參數清單 = [] if 參數 is None else 參數
     with _con.cursor() as cur:
-        return cur.execute(sql, 參數 or []).df()
+        cur.execute(sql, 參數清單)
+        return cur.df()
 
 
 def 資料概況():
@@ -81,7 +85,7 @@ def 各區排行(最少站數):
 
 
 def 鄉鎮小時(鄉鎮):
-    """一個鄉鎮市區各小時的空車比例，並列出全縣市的比例對照。鄉鎮由使用者選，用 ? 傳。"""
+    """各小時的空車比例。鄉鎮為 None 時，合計全市的站次。"""
     return _查詢(
         """
         WITH 全縣市 AS (
@@ -97,11 +101,28 @@ def 鄉鎮小時(鄉鎮):
                any_value(a.全縣市比例)                  AS 全縣市比例
         FROM 歷史 h
         JOIN 全縣市 a ON hour(h.抓取時間) = a.小時
-        WHERE h.鄉鎮市區 = ?
+        WHERE (? IS NULL OR h.鄉鎮市區 = ?)
         GROUP BY ALL
         ORDER BY 小時
         """,
-        [鄉鎮],
+        [鄉鎮, 鄉鎮],
+    )
+
+
+def 站點小時(鄉鎮, 小時):
+    """各站在指定小時的空車和滿站次數，分母為該站的營運次數。"""
+    return _查詢(
+        """
+        SELECT StationUID, 站名, 鄉鎮市區,
+               count(*) AS 營運次數,
+               count(*) FILTER (WHERE 空車) / count(*) AS 空車比例,
+               count(*) FILTER (WHERE 滿站) / count(*) AS 滿站比例
+        FROM 歷史
+        WHERE hour(抓取時間) = ? AND (? IS NULL OR 鄉鎮市區 = ?)
+        GROUP BY StationUID, 站名, 鄉鎮市區
+        ORDER BY StationUID
+        """,
+        [小時, 鄉鎮, 鄉鎮],
     )
 
 
